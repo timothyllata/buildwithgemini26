@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import CourtDiagram from './CourtDiagram.jsx'
 import Spinner from './Spinner.jsx'
+import PlayerVerifier from './PlayerVerifier.jsx'
 
 const NBA_TEAMS = [
   'Atlanta Hawks', 'Boston Celtics', 'Brooklyn Nets', 'Charlotte Hornets',
@@ -74,8 +75,77 @@ function AnalysisSummary({ plays }) {
   )
 }
 
-function PlayCard({ play, videoRef }) {
+function PlayCard({ play, videoRef, onUpdate }) {
   const borderColor = BORDER_COLOR[play.decision_quality] ?? C.grey
+  const [mode, setMode] = useState(null) // null | 'correct' | 'ask'
+  const [draft, setDraft] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(null)
+  const [answer, setAnswer] = useState(null)
+
+  // Strip _roster before sending — it's frontend-only and not needed by the API
+  function playPayload() {
+    const { _roster, ...rest } = play
+    return JSON.stringify(rest)
+  }
+
+  async function submitCorrection() {
+    if (!draft.trim()) return
+    setLoading(true); setError(null)
+    try {
+      const fd = new FormData()
+      fd.append('play', playPayload())
+      fd.append('correction', draft.trim())
+      const res = await fetch('/api/correct-play', { method: 'POST', body: fd })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Correction failed')
+      onUpdate({ ...data.play, _roster: play._roster })
+      setMode(null); setDraft('')
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function submitQuestion() {
+    if (!draft.trim()) return
+    setLoading(true); setError(null); setAnswer(null)
+    try {
+      const fd = new FormData()
+      fd.append('play', playPayload())
+      fd.append('question', draft.trim())
+      const res = await fetch('/api/ask-play', { method: 'POST', body: fd })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Question failed')
+      setAnswer(data.answer)
+      setDraft('')
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function applyAnswer() {
+    if (!answer) return
+    setLoading(true); setError(null)
+    try {
+      const fd = new FormData()
+      fd.append('play', playPayload())
+      fd.append('correction', answer)
+      const res = await fetch('/api/correct-play', { method: 'POST', body: fd })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Update failed')
+      onUpdate({ ...data.play, _roster: play._roster })
+      setMode(null); setDraft(''); setAnswer(null)
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
   return (
     <div style={{
       background: C.surface, border: `1px solid ${C.border}`,
@@ -114,10 +184,111 @@ function PlayCard({ play, videoRef }) {
         )}
       </div>
 
-      <CourtDiagram
-        frames={play.frames}
-        roster={play._roster}
-      />
+      <CourtDiagram frames={play.frames} roster={play._roster} />
+
+      {/* Correction / Q&A section */}
+      <div style={{ marginTop: 12, borderTop: `1px solid ${C.border}`, paddingTop: 10 }}>
+        {mode === null && (
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              onClick={() => { setMode('correct'); setDraft(''); setError(null); setAnswer(null) }}
+              style={{ fontSize: 12, padding: '5px 12px', background: 'transparent', border: `1px solid ${C.border}`, color: C.muted }}
+            >
+              ✎ Correct this play
+            </button>
+            <button
+              onClick={() => { setMode('ask'); setDraft(''); setError(null); setAnswer(null) }}
+              style={{ fontSize: 12, padding: '5px 12px', background: 'transparent', border: `1px solid ${C.border}`, color: C.muted }}
+            >
+              ? Ask a question
+            </button>
+          </div>
+        )}
+
+        {mode === 'correct' && (
+          <div>
+            <p style={{ margin: '0 0 6px', fontSize: 12, color: C.muted }}>What actually happened?</p>
+            <textarea
+              autoFocus
+              value={draft}
+              onChange={e => setDraft(e.target.value)}
+              placeholder="e.g. That was Jose Alvarado driving, not Brunson. The pass went to the corner, not the paint."
+              rows={3}
+              style={{
+                width: '100%', boxSizing: 'border-box', fontSize: 13,
+                background: '#111827', border: `1px solid ${C.border}`,
+                color: C.text, borderRadius: 6, padding: 10, resize: 'vertical',
+              }}
+            />
+            {error && <p style={{ color: C.red, fontSize: 12, margin: '6px 0 0' }}>⚠ {error}</p>}
+            <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+              <button
+                onClick={submitCorrection}
+                disabled={!draft.trim() || loading}
+                style={{ fontSize: 12, padding: '6px 16px' }}
+              >
+                {loading ? <Spinner label="Re-analyzing..." /> : 'Submit & Re-analyze'}
+              </button>
+              <button
+                onClick={() => { setMode(null); setDraft('') }}
+                disabled={loading}
+                style={{ fontSize: 12, padding: '6px 12px', background: 'transparent', border: `1px solid ${C.border}`, color: C.muted }}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {mode === 'ask' && (
+          <div>
+            <p style={{ margin: '0 0 6px', fontSize: 12, color: C.muted }}>Ask about this play:</p>
+            <textarea
+              autoFocus
+              value={draft}
+              onChange={e => setDraft(e.target.value)}
+              placeholder="e.g. Why didn't the shooter pass to the corner instead?"
+              rows={2}
+              style={{
+                width: '100%', boxSizing: 'border-box', fontSize: 13,
+                background: '#111827', border: `1px solid ${C.border}`,
+                color: C.text, borderRadius: 6, padding: 10, resize: 'vertical',
+              }}
+            />
+            {error && <p style={{ color: C.red, fontSize: 12, margin: '6px 0 0' }}>⚠ {error}</p>}
+            {answer && (
+              <div style={{ margin: '8px 0 0', padding: 10, background: '#111827', border: `1px solid ${C.border}`, borderRadius: 6, fontSize: 13, color: C.text, lineHeight: 1.5 }}>
+                {answer}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+              <button
+                onClick={submitQuestion}
+                disabled={!draft.trim() || loading}
+                style={{ fontSize: 12, padding: '6px 16px' }}
+              >
+                {loading ? <Spinner label="Thinking..." /> : 'Ask'}
+              </button>
+              {answer && (
+                <button
+                  onClick={applyAnswer}
+                  disabled={loading}
+                  style={{ fontSize: 12, padding: '6px 16px' }}
+                >
+                  {loading ? <Spinner label="Updating..." /> : 'Apply to analysis'}
+                </button>
+              )}
+              <button
+                onClick={() => { setMode(null); setDraft(''); setAnswer(null) }}
+                disabled={loading}
+                style={{ fontSize: 12, padding: '6px 12px', background: 'transparent', border: `1px solid ${C.border}`, color: C.muted }}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -207,7 +378,7 @@ function RosterLoader({ label, onPlayersLoaded }) {
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 3 }}>
             {players.players.map((p) => (
               <div key={p.name} style={{ fontSize: 12, color: C.muted }}>
-                <strong style={{ color: C.text }}>#{p.jersey} {p.name}</strong> ({p.position}) — 3PT: {(p.three_point_pct * 100).toFixed(1)}%
+                <strong style={{ color: C.text }}>#{p.jersey} {p.name}</strong> ({p.position})
               </div>
             ))}
           </div>
@@ -348,6 +519,8 @@ function App() {
   const [defensePlayers, setDefensePlayers] = useState(null)
   const [offenseColor, setOffenseColor] = useState('')
   const [defenseColor, setDefenseColor] = useState('')
+  const [verifying, setVerifying] = useState(false)
+  const [verifiedPlayers, setVerifiedPlayers] = useState(null)
 
   async function handleUpload() {
     if (!file) return
@@ -366,8 +539,11 @@ function App() {
 
   async function handleAnalyze() {
     if (!uploadResult?.filename) return
-    setAnalyzing(true); setPlays(null); setError(null)
-    const allRoster = [...(offensePlayers || []), ...(defensePlayers || [])]
+    setAnalyzing(true); setPlays(null); setError(null); setVerifying(false)
+    const verifiedAsRoster = (verifiedPlayers || []).map(p => ({
+      name: p.confirmed_name, jersey: p.player_id, position: '', three_point_pct: 0, fg_pct: 0,
+    }))
+    const allRoster = [...(offensePlayers || []), ...(defensePlayers || []), ...verifiedAsRoster]
     const formData = new FormData()
     formData.append('filename', uploadResult.filename)
     if (offensePlayers?.length) formData.append('offense_players', JSON.stringify(offensePlayers))
@@ -399,6 +575,7 @@ function App() {
               setVideoUrl(f ? URL.createObjectURL(f) : null)
               setUploadResult(null); setPlays(null); setError(null)
               setOffenseColor(''); setDefenseColor('')
+              setVerifiedPlayers(null); setVerifying(false)
             }} />
             <button onClick={handleUpload} disabled={!file || uploading || analyzing}>
               {uploading ? <Spinner label="Checking footage..." /> : 'Upload'}
@@ -414,15 +591,14 @@ function App() {
           )}
         </div>
 
-        {/* Setup: roster + colors + analyze */}
-        {uploadResult?.viable && !plays && (
+        {/* Setup: roster + colors + verify + analyze */}
+        {uploadResult?.viable && !plays && !verifying && (
           <div style={{ marginBottom: 24 }}>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 16 }}>
               <RosterLoader label="Offensive team" onPlayersLoaded={setOffensePlayers} />
               <RosterLoader label="Defensive team" onPlayersLoaded={setDefensePlayers} />
             </div>
 
-            {/* Jersey color tagging */}
             <div style={{ padding: 16, background: C.surface, borderRadius: 8, border: `1px solid ${C.border}`, marginBottom: 16 }}>
               <p style={{ margin: '0 0 14px', fontWeight: 600, fontSize: 13, color: C.text }}>
                 Jersey Colors <span style={{ fontWeight: 400, color: C.muted }}>(optional — helps identify teams)</span>
@@ -438,9 +614,46 @@ function App() {
               )}
             </div>
 
-            <button onClick={handleAnalyze} disabled={analyzing} style={{ fontSize: 15, padding: '10px 28px' }}>
-              {analyzing ? <Spinner label="Analyzing footage... (this may take a minute)" /> : 'Analyze Footage'}
-            </button>
+            {!verifiedPlayers ? (
+              <div>
+                <p style={{ margin: '0 0 12px', fontSize: 13, color: C.muted }}>
+                  Identify players before analyzing so the AI knows who is who.
+                </p>
+                <button onClick={() => setVerifying(true)} style={{ fontSize: 15, padding: '10px 28px' }}>
+                  Identify Players
+                </button>
+              </div>
+            ) : (
+              <div>
+                <p style={{ margin: '0 0 12px', fontSize: 13, color: C.green, fontWeight: 600 }}>
+                  ✓ {verifiedPlayers.length} player{verifiedPlayers.length !== 1 ? 's' : ''} identified
+                </p>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                  <button onClick={handleAnalyze} disabled={analyzing} style={{ fontSize: 15, padding: '10px 28px' }}>
+                    {analyzing ? <Spinner label="Analyzing footage... (this may take a minute)" /> : 'Analyze Footage'}
+                  </button>
+                  <button
+                    onClick={() => setVerifying(true)}
+                    disabled={analyzing}
+                    style={{ fontSize: 13, padding: '10px 18px', background: 'transparent', border: `1px solid ${C.border}`, color: C.muted }}
+                  >
+                    Re-identify Players
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Player verification */}
+        {uploadResult?.viable && !plays && verifying && (
+          <div style={{ marginBottom: 24 }}>
+            <PlayerVerifier
+              filename={uploadResult.filename}
+              roster={[...(offensePlayers || []), ...(defensePlayers || [])]}
+              onConfirmed={(confirmed) => { setVerifiedPlayers(confirmed); setVerifying(false) }}
+              onCancel={() => setVerifying(false)}
+            />
           </div>
         )}
 
@@ -457,12 +670,33 @@ function App() {
                   style={{ width: '100%', borderRadius: 10, background: '#000', display: 'block' }}
                 />
                 <HighlightsPanel filename={uploadResult?.filename} videoRef={videoRef} />
+                <div style={{ marginTop: 10, display: 'flex', gap: 8 }}>
+                  <button
+                    onClick={() => { setPlays(null); setVerifying(true) }}
+                    style={{ fontSize: 12, padding: '7px 14px', background: 'transparent', border: `1px solid ${C.border}`, color: C.muted }}
+                  >
+                    Re-verify Players
+                  </button>
+                  <button
+                    onClick={() => { setPlays(null) }}
+                    style={{ fontSize: 12, padding: '7px 14px', background: 'transparent', border: `1px solid ${C.border}`, color: C.muted }}
+                  >
+                    Re-analyze
+                  </button>
+                </div>
               </div>
               <div style={{ flex: 1, minWidth: 0, maxHeight: 'calc(100vh - 120px)', overflowY: 'auto' }}>
                 <h2 style={{ marginTop: 0, marginBottom: 16, fontSize: 16, color: C.text }}>
                   Play Analysis <span style={{ color: C.muted, fontWeight: 400 }}>({plays.length} plays)</span>
                 </h2>
-                {plays.map((play, i) => <PlayCard key={i} play={play} videoRef={videoRef} />)}
+                {plays.map((play, i) => (
+                  <PlayCard
+                    key={i}
+                    play={play}
+                    videoRef={videoRef}
+                    onUpdate={updated => setPlays(prev => prev.map((p, idx) => idx === i ? updated : p))}
+                  />
+                ))}
               </div>
             </div>
           </div>

@@ -177,6 +177,49 @@ def build_player_context(offense: list[dict], defense: list[dict]) -> str:
     return "\n".join(lines)
 
 
+ROLE_KEYWORDS = {'ball handler', 'shooter', 'defender', 'runner', 'cutter', 'screener', 'unidentified'}
+
+
+def scrub_unverified_names(plays: list, player_map: list) -> list:
+    """Replace any player name Gemini invented that wasn't in the verified list."""
+    verified = {e['confirmed_name'].lower(): e['confirmed_name'] for e in player_map}
+
+    # Collect every name Gemini used across all plays
+    gemini_names: set[str] = set()
+    for play in plays:
+        gemini_names.update(play.get('players_involved') or [])
+        gemini_names.update(play.get('defensive_team_involved') or [])
+
+    # Names that are not verified and not role descriptions
+    unverified = {
+        n for n in gemini_names
+        if n.lower() not in verified
+        and not any(kw in n.lower() for kw in ROLE_KEYWORDS)
+        and n.strip()
+    }
+
+    def clean_name(name: str) -> str:
+        return name if name.lower() in verified else 'unidentified player'
+
+    def clean_text(text: str) -> str:
+        if not text:
+            return text
+        for name in unverified:
+            text = text.replace(name, 'unidentified player')
+        return text
+
+    result = []
+    for play in plays:
+        p = dict(play)
+        p['players_involved'] = [clean_name(n) for n in (play.get('players_involved') or [])]
+        p['defensive_team_involved'] = [clean_name(n) for n in (play.get('defensive_team_involved') or [])]
+        p['description'] = clean_text(play.get('description', ''))
+        p['what_should_have_happened'] = clean_text(play.get('what_should_have_happened', ''))
+        p['defensive_what_should_have_happened'] = clean_text(play.get('defensive_what_should_have_happened', ''))
+        result.append(p)
+    return result
+
+
 app = FastAPI()
 
 app.add_middleware(
@@ -287,10 +330,22 @@ async def analyze_video(
     if PLAYER_MAP_PATH.exists():
         try:
             player_map = json.loads(PLAYER_MAP_PATH.read_text())
-            lines = ["CONFIRMED PLAYER IDENTITIES FROM USER VERIFICATION:"]
+            lines = [
+                "PLAYER IDENTITY RULES — STRICTLY ENFORCED:",
+                "The user has manually verified the following players by watching the video.",
+                "These are the ONLY real player names you are allowed to use in your analysis.",
+            ]
             for entry in player_map:
                 lines.append(f"  Jersey #{entry['player_id']} = {entry['confirmed_name']}")
-            lines.append("Use these names when referring to these players. Do not guess other names.")
+            lines += [
+                "",
+                "HARD RULES:",
+                "- NEVER use any player name that is not in the list above.",
+                "- NEVER use names from your training data or knowledge of the teams.",
+                "- If you cannot confirm who a player is from the list above, refer to them by role ONLY:",
+                "  'ball handler', 'weak side shooter', 'help defender', 'rim runner', etc.",
+                "- Violating these rules by naming an unverified player is a critical error.",
+            ]
             system_prompt = "\n".join(lines) + "\n\n" + system_prompt
         except Exception:
             pass
@@ -317,7 +372,102 @@ async def analyze_video(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+    # Post-process: scrub any name Gemini invented that wasn't in the verified list
+    if PLAYER_MAP_PATH.exists():
+        try:
+            player_map = json.loads(PLAYER_MAP_PATH.read_text())
+            plays = scrub_unverified_names(plays, player_map)
+        except Exception:
+            pass
+
     return {"plays": plays}
+
+
+@app.post("/correct-play")
+async def correct_play(
+    play: str = Form(...),
+    correction: str = Form(...),
+):
+    original = json.loads(play)
+
+    # Load verified player names if available
+    player_context = ""
+    if PLAYER_MAP_PATH.exists():
+        try:
+            player_map = json.loads(PLAYER_MAP_PATH.read_text())
+            lines = ["Verified players:"]
+            for e in player_map:
+                lines.append(f"  Jersey #{e['player_id']} = {e['confirmed_name']}")
+            player_context = "\n".join(lines) + "\n\n"
+        except Exception:
+            pass
+
+    prompt = f"""{player_context}A basketball play was analyzed incorrectly. Here is the original (wrong) analysis:
+{json.dumps(original, indent=2)}
+
+The user has provided this correction:
+\"{correction}\"
+
+Revise the analysis to reflect what actually happened according to the user's correction.
+Keep the same JSON structure and all fields. Update description, players_involved, defensive_team_involved, decision_quality, execution_quality, defensive_decision_quality, what_should_have_happened, defensive_what_should_have_happened, and frames to match the corrected version.
+Only use player names from the verified players list above. Use role descriptions for anyone not verified.
+Return ONLY the corrected JSON object, no explanation."""
+
+    try:
+        response = client.models.generate_content(
+            model="gemini-3.1-flash-lite-preview",
+            contents=[prompt],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        corrected = json.loads(response.text)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    # Scrub any unverified names from the corrected play too
+    if PLAYER_MAP_PATH.exists():
+        try:
+            player_map = json.loads(PLAYER_MAP_PATH.read_text())
+            corrected = scrub_unverified_names([corrected], player_map)[0]
+        except Exception:
+            pass
+
+    return {"play": corrected}
+
+
+@app.post("/ask-play")
+async def ask_play(
+    play: str = Form(...),
+    question: str = Form(...),
+):
+    original = json.loads(play)
+
+    player_context = ""
+    if PLAYER_MAP_PATH.exists():
+        try:
+            player_map = json.loads(PLAYER_MAP_PATH.read_text())
+            lines = ["Verified players:"]
+            for e in player_map:
+                lines.append(f"  Jersey #{e['player_id']} = {e['confirmed_name']}")
+            player_context = "\n".join(lines) + "\n\n"
+        except Exception:
+            pass
+
+    prompt = f"""{player_context}Here is an analyzed basketball play:
+{json.dumps(original, indent=2)}
+
+A user has a question about this play:
+\"{question}\"
+
+Answer the question concisely as an expert basketball analyst. Do not rewrite or change the analysis — just answer the question. Plain text only, no JSON."""
+
+    try:
+        response = client.models.generate_content(
+            model="gemini-3.1-flash-lite-preview",
+            contents=[prompt],
+        )
+        return {"answer": response.text.strip()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/highlights")

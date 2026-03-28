@@ -13,7 +13,6 @@ const C = {
 function RosterDropdown({ value, onChange, roster }) {
   const [query, setQuery] = useState(value)
   const [open, setOpen] = useState(false)
-  const ref = useRef(null)
   const filtered = roster.filter(p =>
     p.name.toLowerCase().includes(query.toLowerCase())
   ).slice(0, 10)
@@ -21,7 +20,7 @@ function RosterDropdown({ value, onChange, roster }) {
   function select(name) { setQuery(name); onChange(name); setOpen(false) }
 
   return (
-    <div ref={ref} style={{ position: 'relative', flex: 1 }}>
+    <div style={{ position: 'relative', flex: 1 }}>
       <input
         autoFocus
         type="text"
@@ -57,20 +56,22 @@ function RosterDropdown({ value, onChange, roster }) {
 }
 
 export default function PlayerVerifier({ filename, roster, onConfirmed, onCancel }) {
-  const [phase, setPhase] = useState('idle') // idle | loading | ready
+  const [phase, setPhase] = useState('idle') // idle | loading | ready | done
   const [frameUrls, setFrameUrls] = useState([])
-  const [activeFrame, setActiveFrame] = useState(0)
+  const [frameIndex, setFrameIndex] = useState(0)
   const [imgLoaded, setImgLoaded] = useState(false)
   const [error, setError] = useState(null)
-  const [pins, setPins] = useState([]) // [{x, y, name, jersey}]
-  const [pending, setPending] = useState(null) // {x, y} click position in %
+  // pins stored per frame: { [frameIndex]: [{x, y, name, jersey}] }
+  const [pinsByFrame, setPinsByFrame] = useState({})
+  const [pending, setPending] = useState(null)
   const [pendingName, setPendingName] = useState('')
-  const [pendingJersey, setPendingJersey] = useState('')
   const imgRef = useRef(null)
 
-  const frameUrl = frameUrls[activeFrame] ?? null
+  const currentPins = pinsByFrame[frameIndex] || []
+  const totalFrames = frameUrls.length
+  const isLastFrame = frameIndex === totalFrames - 1
 
-  async function loadFrame() {
+  async function loadFrames() {
     setPhase('loading')
     setError(null)
     try {
@@ -80,7 +81,7 @@ export default function PlayerVerifier({ filename, roster, onConfirmed, onCancel
       const d = await res.json()
       if (!res.ok) throw new Error(d.detail || 'Frame extraction failed')
       setFrameUrls(d.frame_filenames.map(f => `/frames/${f}`))
-      setActiveFrame(0)
+      setFrameIndex(0)
       setPhase('ready')
     } catch (e) {
       setError(e.message)
@@ -100,22 +101,38 @@ export default function PlayerVerifier({ filename, roster, onConfirmed, onCancel
 
   function addPin() {
     if (!pendingName.trim()) return
-    setPins(prev => [...prev, {
-      x: pending.x,
-      y: pending.y,
-      name: pendingName.trim(),
-      jersey: pendingJersey.trim(),
-    }])
+    setPinsByFrame(prev => ({
+      ...prev,
+      [frameIndex]: [...(prev[frameIndex] || []), {
+        x: pending.x,
+        y: pending.y,
+        name: pendingName.trim(),
+      }]
+    }))
     setPending(null)
   }
 
   function removePin(i) {
-    setPins(prev => prev.filter((_, idx) => idx !== i))
+    setPinsByFrame(prev => ({
+      ...prev,
+      [frameIndex]: (prev[frameIndex] || []).filter((_, idx) => idx !== i)
+    }))
+  }
+
+  function advanceFrame() {
+    setPending(null)
+    setImgLoaded(false)
+    setFrameIndex(i => i + 1)
   }
 
   async function handleConfirm() {
-    const confirmed = pins.map(p => ({
-      player_id: p.jersey || 'unknown',
+    // Deduplicate by name across all frames
+    const seen = new Map()
+    Object.values(pinsByFrame).flat().forEach(p => {
+      if (!seen.has(p.name)) seen.set(p.name, p)
+    })
+    const confirmed = Array.from(seen.values()).map(p => ({
+      player_id: 'unknown',
       confirmed_name: p.name,
     }))
     try {
@@ -126,15 +143,18 @@ export default function PlayerVerifier({ filename, roster, onConfirmed, onCancel
     onConfirmed(confirmed)
   }
 
-  // ── Idle: show start button ──
+  // ── Idle ──
   if (phase === 'idle') return (
     <div style={{ padding: 20, background: C.surface, borderRadius: 8, border: `1px solid ${C.border}` }}>
       {error && <p style={{ color: C.red, margin: '0 0 12px', fontSize: 13 }}>⚠ {error}</p>}
-      <p style={{ margin: '0 0 14px', fontSize: 13, color: C.muted }}>
-        Extract a frame from your video and click on each player to name them before analysis.
+      <p style={{ margin: '0 0 6px', fontSize: 13, color: C.muted }}>
+        Extract frames from your video and click each player to name them.
+      </p>
+      <p style={{ margin: '0 0 14px', fontSize: 12, color: C.muted }}>
+        Tip: if players are too close to tell apart, label as many as you can identify by jersey number. Skip anyone truly unclear.
       </p>
       <div style={{ display: 'flex', gap: 8 }}>
-        <button onClick={loadFrame} style={{ fontSize: 14, padding: '9px 20px' }}>Extract Frame</button>
+        <button onClick={loadFrames} style={{ fontSize: 14, padding: '9px 20px' }}>Extract Frames</button>
         <button onClick={onCancel} style={{ background: 'transparent', border: `1px solid ${C.border}`, color: C.muted, fontSize: 13, padding: '9px 16px' }}>Cancel</button>
       </div>
     </div>
@@ -144,35 +164,24 @@ export default function PlayerVerifier({ filename, roster, onConfirmed, onCancel
   if (phase === 'loading') return (
     <div style={{ padding: 48, background: C.surface, borderRadius: 8, border: `1px solid ${C.border}`, textAlign: 'center' }}>
       <div style={{ fontSize: 36, marginBottom: 12 }}>🏀</div>
-      <p style={{ color: C.muted, margin: 0 }}>Extracting frame...</p>
+      <p style={{ color: C.muted, margin: 0 }}>Extracting frames...</p>
     </div>
   )
 
-  // ── Ready: click-to-identify ──
+  // ── Ready: one frame at a time ──
+  const frameUrl = frameUrls[frameIndex]
+
   return (
     <div>
-      <p style={{ margin: '0 0 10px', fontSize: 13, color: C.muted }}>
-        Click on a player in the frame to name them. Switch frames if a player is hidden.
-      </p>
-
-      {/* Frame thumbnails */}
-      {frameUrls.length > 1 && (
-        <div style={{ display: 'flex', gap: 6, marginBottom: 10, overflowX: 'auto' }}>
-          {frameUrls.map((url, i) => (
-            <div
-              key={i}
-              onClick={() => { setActiveFrame(i); setImgLoaded(false); setPending(null) }}
-              style={{
-                flexShrink: 0, cursor: 'pointer', borderRadius: 4,
-                border: `2px solid ${i === activeFrame ? C.orange : C.border}`,
-                overflow: 'hidden', width: 80, height: 50,
-              }}
-            >
-              <img src={url} alt={`Frame ${i + 1}`} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
-            </div>
-          ))}
-        </div>
-      )}
+      {/* Frame counter */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+        <p style={{ margin: 0, fontSize: 13, color: C.muted }}>
+          Frame <strong style={{ color: C.text }}>{frameIndex + 1}</strong> of {totalFrames} — click players to name them
+        </p>
+        <p style={{ margin: 0, fontSize: 12, color: C.muted }}>
+          {currentPins.length} labeled this frame
+        </p>
+      </div>
 
       {/* Frame + overlay */}
       <div style={{ position: 'relative', lineHeight: 0, borderRadius: 8, overflow: 'hidden', background: C.surface, cursor: 'crosshair' }}>
@@ -184,14 +193,14 @@ export default function PlayerVerifier({ filename, roster, onConfirmed, onCancel
         <img
           ref={imgRef}
           src={frameUrl}
-          alt="Game frame"
+          alt={`Frame ${frameIndex + 1}`}
           onLoad={() => setImgLoaded(true)}
           onClick={handleImageClick}
           style={{ width: '100%', display: 'block', opacity: imgLoaded ? 1 : 0, transition: 'opacity 0.2s', userSelect: 'none' }}
         />
 
-        {/* Confirmed pins */}
-        {pins.map((pin, i) => (
+        {/* Pins for current frame only */}
+        {currentPins.map((pin, i) => (
           <div
             key={i}
             onClick={e => { e.stopPropagation(); removePin(i) }}
@@ -213,7 +222,7 @@ export default function PlayerVerifier({ filename, roster, onConfirmed, onCancel
               zIndex: 10,
             }}
           >
-            {pin.jersey ? `#${pin.jersey} ` : ''}{pin.name}
+            {pin.name}
           </div>
         ))}
 
@@ -235,13 +244,6 @@ export default function PlayerVerifier({ filename, roster, onConfirmed, onCancel
             }}
           >
             <p style={{ margin: '0 0 8px', fontSize: 12, color: C.muted }}>Who is this player?</p>
-            <input
-              type="text"
-              placeholder="Jersey # (optional)"
-              value={pendingJersey}
-              onChange={e => setPendingJersey(e.target.value)}
-              style={{ width: '100%', boxSizing: 'border-box', fontSize: 13, marginBottom: 6 }}
-            />
             {roster?.length > 0 ? (
               <RosterDropdown value={pendingName} onChange={setPendingName} roster={roster} />
             ) : (
@@ -260,32 +262,43 @@ export default function PlayerVerifier({ filename, roster, onConfirmed, onCancel
                 Add
               </button>
               <button onClick={() => setPending(null)} style={{ flex: 1, fontSize: 12, padding: '6px 0', background: 'transparent', border: `1px solid ${C.border}`, color: C.muted }}>
-                Cancel
+                Skip
               </button>
             </div>
           </div>
         )}
       </div>
 
-      {/* Confirmed list + actions */}
+      {/* Current frame pin list + navigation */}
       <div style={{ marginTop: 12, padding: 14, background: C.surface, borderRadius: 8, border: `1px solid ${C.border}` }}>
-        {pins.length === 0 ? (
-          <p style={{ margin: '0 0 12px', fontSize: 13, color: C.muted }}>No players named yet. Click on players above to identify them.</p>
+        {currentPins.length === 0 ? (
+          <p style={{ margin: '0 0 12px', fontSize: 13, color: C.muted }}>
+            No players labeled on this frame. Click players above, or continue to the next frame.
+          </p>
         ) : (
           <div style={{ marginBottom: 12 }}>
-            <p style={{ margin: '0 0 8px', fontSize: 13, fontWeight: 600, color: C.text }}>{pins.length} player{pins.length !== 1 ? 's' : ''} identified:</p>
-            {pins.map((pin, i) => (
+            <p style={{ margin: '0 0 8px', fontSize: 13, fontWeight: 600, color: C.text }}>
+              {currentPins.length} labeled this frame:
+            </p>
+            {currentPins.map((pin, i) => (
               <div key={i} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: C.muted, marginBottom: 4 }}>
-                <span><span style={{ color: C.orange }}>{pin.jersey ? `#${pin.jersey}` : '?'}</span> {pin.name}</span>
+                <span style={{ color: C.orange }}>{pin.name}</span>
                 <span onClick={() => removePin(i)} style={{ cursor: 'pointer', color: C.red, fontSize: 12 }}>remove</span>
               </div>
             ))}
           </div>
         )}
+
         <div style={{ display: 'flex', gap: 8 }}>
-          <button onClick={handleConfirm} style={{ fontSize: 14, padding: '9px 20px' }}>
-            {pins.length > 0 ? 'Confirm & Continue' : 'Skip Verification'}
-          </button>
+          {!isLastFrame ? (
+            <button onClick={advanceFrame} style={{ fontSize: 14, padding: '9px 20px' }}>
+              Next Frame →
+            </button>
+          ) : (
+            <button onClick={handleConfirm} style={{ fontSize: 14, padding: '9px 20px' }}>
+              {Object.values(pinsByFrame).flat().length > 0 ? 'Confirm & Continue' : 'Skip Identification'}
+            </button>
+          )}
           <button onClick={onCancel} style={{ background: 'transparent', border: `1px solid ${C.border}`, color: C.muted, fontSize: 13, padding: '9px 16px' }}>
             Cancel
           </button>
