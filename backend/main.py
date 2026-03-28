@@ -2,12 +2,16 @@ import os
 import re
 import json
 import time
+import base64
 import pathlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
+import cv2
 from google import genai
+from google.genai import types
 from fastapi import FastAPI, UploadFile, HTTPException, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from nba_api.stats.static import teams as nba_teams
 from nba_api.stats.endpoints import commonteamroster, playercareerstats
 
@@ -21,6 +25,16 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 
 UPLOADS_DIR = pathlib.Path(__file__).parent / "uploads"
 UPLOADS_DIR.mkdir(exist_ok=True)
+FRAMES_DIR = UPLOADS_DIR / "frames"
+FRAMES_DIR.mkdir(exist_ok=True)
+PLAYER_MAP_PATH = UPLOADS_DIR / "player_map.json"
+
+IDENTIFY_PROMPT = """This is a frame from a basketball game.
+List every player visible on court. For each player return their jersey number and name if readable.
+Output ONLY a JSON array, no markdown, no explanation:
+[{"player_id": "jersey number as string, or unknown", "name_guess": "full name if jersey is clearly readable, otherwise unknown"}]
+Never guess a name unless you can clearly read the jersey number on their shirt.
+Output only the JSON array."""
 
 VIABILITY_PROMPT = (
     "Is this a basketball game with clear enough footage for play analysis? "
@@ -28,6 +42,13 @@ VIABILITY_PROMPT = (
 )
 
 ANALYST_SYSTEM_PROMPT = """You are an expert basketball analyst and coach. Analyze plays using these principles:
+
+PLAY READING (do this first, before any evaluation):
+1. Identify who has the ball at the start of the play.
+2. Trace possession step by step — passes, drives, catches — before deciding what happened.
+3. Determine the shot type (layup, floater, mid-range, three-pointer, dunk) based on where the shooter is when they release the ball, not where they started.
+4. If the shot was blocked, note the block as the primary defensive event. Do not describe a blocked shot as a miss.
+5. Do not assign a play to a player unless you can confirm they touched the ball.
 
 DECISION VS EXECUTION: Always separate decision quality from execution quality.
 A missed shot after an open look = good decision, poor execution.
@@ -52,6 +73,9 @@ DEFENSIVE EVALUATION:
 - Flag when a defender over-helps and leaves a shooter open.
 - Flag when a defender fails to box out on a rebound opportunity.
 - Evaluate whether the defense is playing the correct scheme given the offensive action.
+
+TIMESTAMPS:
+The "timestamp" field must reflect when the play occurs in the video file itself (measured from the start of the video, e.g. 0:03, 0:15), NOT the game clock shown on the scoreboard overlay. Ignore the on-screen game clock entirely.
 
 OUTPUT FORMAT:
 Return a JSON array of plays. Each play:
@@ -82,16 +106,20 @@ Return a JSON array of plays. Each play:
   ]
 }
 
-Provide 4-6 keyframes per play in the "frames" array showing how players moved during the play.
-"time" is seconds elapsed since the start of this play (first keyframe is always time: 0.0).
-The last keyframe should show where players ended up after the play concluded.
+Provide 4-6 keyframes per play in the "frames" array showing the CORRECT/IDEAL execution of the play — not what actually happened, but what should have happened.
+"time" is seconds elapsed (first keyframe is always time: 0.0, last is when the ideal play would end).
+Show correct spacing, movement, and positioning for the ideal outcome.
 Coordinates are percentage-based on a standard NBA half court.
 0,0 is bottom-left corner, 100,100 is top-right corner, basket is at 50,5.
-Estimate player positions as accurately as possible for each keyframe.
 
 For any situation not covered by the above rules, use your general basketball knowledge to evaluate the decision.
 Always make a judgment — never return null or skip a play. When uncertain, set any quality field to "neutral"
 and explain your reasoning in the corresponding what_should_have_happened field.
+
+PLAYER IDENTIFICATION:
+If you cannot clearly identify a player by jersey number or appearance, refer to them by role instead:
+"ball handler", "weak side shooter", "rim runner", "help defender", etc. Never guess a name.
+Only use a player's name if you can clearly read their jersey number and it matches the provided roster.
 
 Return only the JSON array. No markdown, no explanation outside the array."""
 
@@ -159,6 +187,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.mount("/frames", StaticFiles(directory=str(FRAMES_DIR)), name="frames")
+
 
 @app.get("/health")
 def health():
@@ -196,6 +226,8 @@ def get_players(team: str = Query(...)):
 @app.post("/upload")
 async def upload_video(file: UploadFile):
     save_path = UPLOADS_DIR / file.filename
+    if PLAYER_MAP_PATH.exists():
+        PLAYER_MAP_PATH.unlink()
     try:
         contents = await file.read()
         save_path.write_bytes(contents)
@@ -203,7 +235,7 @@ async def upload_video(file: UploadFile):
         gemini_file = upload_to_gemini(save_path, file.content_type)
 
         response = client.models.generate_content(
-            model="gemini-3-flash-preview",
+            model="gemini-3.1-flash-lite-preview",
             contents=[VIABILITY_PROMPT, gemini_file],
         )
         answer = response.text.strip()
@@ -227,6 +259,8 @@ async def analyze_video(
     filename: str = Form(...),
     offense_players: str = Form(None),
     defense_players: str = Form(None),
+    offense_color: str = Form(None),
+    defense_color: str = Form(None),
 ):
     save_path = UPLOADS_DIR / filename
     if not save_path.exists():
@@ -241,6 +275,26 @@ async def analyze_video(
     except json.JSONDecodeError:
         pass
 
+    if offense_color or defense_color:
+        color_lines = ["TEAM IDENTIFICATION BY JERSEY COLOR:"]
+        if offense_color:
+            color_lines.append(f"  The offensive team wears {offense_color} jerseys.")
+        if defense_color:
+            color_lines.append(f"  The defensive team wears {defense_color} jerseys.")
+        color_lines.append("  Use jersey/uniform color to determine which team each player belongs to.")
+        system_prompt = "\n".join(color_lines) + "\n\n" + system_prompt
+
+    if PLAYER_MAP_PATH.exists():
+        try:
+            player_map = json.loads(PLAYER_MAP_PATH.read_text())
+            lines = ["CONFIRMED PLAYER IDENTITIES FROM USER VERIFICATION:"]
+            for entry in player_map:
+                lines.append(f"  Jersey #{entry['player_id']} = {entry['confirmed_name']}")
+            lines.append("Use these names when referring to these players. Do not guess other names.")
+            system_prompt = "\n".join(lines) + "\n\n" + system_prompt
+        except Exception:
+            pass
+
     try:
         mime_type = "video/mp4"
         if filename.endswith(".webm"):
@@ -251,15 +305,13 @@ async def analyze_video(
         gemini_file = upload_to_gemini(save_path, mime_type)
 
         response = client.models.generate_content(
-            model="gemini-3-flash-preview",
+            model="gemini-3.1-flash-lite-preview",
             contents=[system_prompt, "Analyze all plays in this video.", gemini_file],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+            ),
         )
-        raw = response.text.strip()
-
-        raw = re.sub(r"^```(?:json)?\s*", "", raw)
-        raw = re.sub(r"\s*```$", "", raw)
-
-        plays = json.loads(raw)
+        plays = json.loads(response.text)
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=500, detail=f"Failed to parse Gemini response as JSON: {e}")
     except Exception as e:
@@ -292,17 +344,104 @@ async def get_highlights(filename: str = Form(...), player_name: str = Form(...)
         gemini_file = upload_to_gemini(save_path, mime_type)
 
         response = client.models.generate_content(
-            model="gemini-3-flash-preview",
+            model="gemini-3.1-flash-lite-preview",
             contents=[prompt, gemini_file],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+            ),
         )
-        raw = response.text.strip()
-        raw = re.sub(r"^```(?:json)?\s*", "", raw)
-        raw = re.sub(r"\s*```$", "", raw)
-
-        highlights = json.loads(raw)
+        highlights = json.loads(response.text)
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=500, detail=f"Failed to parse Gemini response as JSON: {e}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
     return {"highlights": highlights}
+
+
+@app.post("/extract-frames")
+async def extract_frames(filename: str = Form(...)):
+    save_path = UPLOADS_DIR / filename
+    if not save_path.exists():
+        raise HTTPException(status_code=404, detail="File not found. Please upload again.")
+
+    cap = cv2.VideoCapture(str(save_path))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    duration = total_frames / fps if fps > 0 else 0
+
+    # Always extract at least 3 frames, up to 5 for longer clips
+    num = max(3, min(5, int(duration / 3)))
+    step = duration / (num + 1)
+    timestamps = [max(0.1, step * (i + 1)) for i in range(num)]
+
+    frame_filenames = []
+    stem = pathlib.Path(filename).stem
+    for ts in timestamps:
+        cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000)
+        ret, frame = cap.read()
+        if ret:
+            name = f"{stem}_{int(ts)}s.jpg"
+            cv2.imwrite(str(FRAMES_DIR / name), frame)
+            frame_filenames.append(name)
+    cap.release()
+
+    if not frame_filenames:
+        raise HTTPException(status_code=500, detail="Failed to extract frames from video.")
+
+    return {"frame_filenames": frame_filenames}
+
+
+@app.post("/identify-players")
+async def identify_players(frame_filenames: str = Form(...)):
+    filenames = json.loads(frame_filenames)
+    seen: dict[str, dict] = {}
+    errors = []
+
+    for frame_filename in filenames:
+        frame_path = FRAMES_DIR / frame_filename
+        if not frame_path.exists():
+            errors.append(f"{frame_filename}: file not found")
+            continue
+        img_bytes = frame_path.read_bytes()
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.1-flash-image-preview",
+                contents=[
+                    IDENTIFY_PROMPT,
+                    types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                ),
+            )
+            raw = response.text.strip()
+            try:
+                players = json.loads(raw)
+            except json.JSONDecodeError:
+                m = re.search(r"\[.*?\]", raw, re.DOTALL)
+                if not m:
+                    raise
+                players = json.loads(m.group(0))
+            if not isinstance(players, list):
+                players = [players]
+            for p in players:
+                key = f"{p.get('player_id', 'unknown')}_{p.get('team', '')}"
+                if key not in seen:
+                    p["frame_filename"] = frame_filename
+                    seen[key] = p
+        except Exception as e:
+            errors.append(f"{frame_filename}: {e}")
+            continue
+
+    if not seen and errors:
+        raise HTTPException(status_code=500, detail="; ".join(errors))
+
+    return {"players": list(seen.values())}
+
+
+@app.post("/confirm-players")
+async def confirm_players(confirmed: str = Form(...)):
+    player_map = json.loads(confirmed)
+    PLAYER_MAP_PATH.write_text(json.dumps(player_map))
+    return {"status": "ok", "count": len(player_map)}

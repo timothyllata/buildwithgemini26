@@ -4,3 +4,4 @@ python-multipart
 google-genai
 python-dotenv
 nba_api
+opencv-python-headless

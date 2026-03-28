@@ -1,20 +1,19 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 
 const W = 400
 const H = 350
+const PLAY_SPEED = 0.4 // 0.4x real speed so movement is easy to follow
 
 function toSvg(cx, cy) {
   return { x: (cx / 100) * W, y: H - (cy / 100) * H }
 }
 
-function parseTimestamp(ts) {
-  if (!ts) return 0
-  const parts = ts.split(':').map(Number)
-  return parts.length === 2 ? parts[0] * 60 + parts[1] : parts[0]
+function easeInOut(t) {
+  return t * t * (3 - 2 * t)
 }
 
 function lerp(a, b, t) {
-  return a + (b - a) * t
+  return a + (b - a) * easeInOut(t)
 }
 
 function interpolateFrame(frames, relTime) {
@@ -101,34 +100,43 @@ function PlayerDot({ player, number, roster }) {
   )
 }
 
-export default function CourtDiagram({ frames, playTimestamp, videoRef, roster }) {
+export default function CourtDiagram({ frames, roster }) {
   const [currentFrame, setCurrentFrame] = useState(null)
+  const animRef = useRef(null)
+  const startRef = useRef(null)
 
   useEffect(() => {
     if (!frames?.length) return
     setCurrentFrame(frames[0])
 
-    const video = videoRef?.current
-    if (!video) return
+    const duration = frames[frames.length - 1].time
+    if (duration <= 0) return
 
-    const playStart = parseTimestamp(playTimestamp)
+    startRef.current = null
 
-    function onTimeUpdate() {
-      const relTime = video.currentTime - playStart
-      setCurrentFrame(interpolateFrame(frames, relTime))
+    function animate(timestamp) {
+      if (!startRef.current) startRef.current = timestamp
+      const elapsed = (timestamp - startRef.current) / 1000
+      const playTime = (elapsed * PLAY_SPEED) % duration
+      setCurrentFrame(interpolateFrame(frames, playTime))
+      animRef.current = requestAnimationFrame(animate)
     }
 
-    video.addEventListener('timeupdate', onTimeUpdate)
-    return () => video.removeEventListener('timeupdate', onTimeUpdate)
-  }, [frames, playTimestamp, videoRef])
+    animRef.current = requestAnimationFrame(animate)
+    return () => cancelAnimationFrame(animRef.current)
+  }, [frames])
 
   if (!currentFrame) return null
 
-  const { players = [], ball_x, ball_y } = currentFrame
+  const { players: allPlayers = [], ball_x, ball_y } = currentFrame
+  const players = allPlayers.filter(p => p.team === 'offense')
   const ball = (ball_x != null && ball_y != null) ? toSvg(ball_x, ball_y) : null
 
   return (
     <div style={{ marginTop: 14 }}>
+      <p style={{ margin: '0 0 6px', fontSize: 11, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+        Correct Move
+      </p>
       <svg
         viewBox={`0 0 ${W} ${H}`}
         width="100%"
@@ -144,7 +152,6 @@ export default function CourtDiagram({ frames, playTimestamp, videoRef, roster }
       </svg>
       <div style={{ display: 'flex', gap: 16, marginTop: 6, fontSize: 12, color: '#6b7280' }}>
         <span><span style={{ color: '#2563eb' }}>●</span> Offense</span>
-        <span><span style={{ color: '#dc2626' }}>●</span> Defense</span>
         <span><span style={{ color: '#f97316' }}>●</span> Ball</span>
       </div>
     </div>

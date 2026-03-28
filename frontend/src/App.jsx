@@ -53,28 +53,22 @@ function StatTile({ label, value, color, small }) {
 
 function AnalysisSummary({ plays }) {
   const total = plays.length
-  const pct = (n) => total > 0 ? Math.round((n / total) * 100) : 0
 
   const offGood = plays.filter(p => p.decision_quality === 'good').length
-  const offPoor = plays.filter(p => p.decision_quality === 'poor').length
+  const offDecided = offGood + plays.filter(p => p.decision_quality === 'poor').length
 
   const defGood = plays.filter(p => p.defensive_decision_quality === 'good').length
-  const defPoor = plays.filter(p => p.defensive_decision_quality === 'poor').length
+  const defDecided = defGood + plays.filter(p => p.defensive_decision_quality === 'poor').length
 
-  const mostCommon = plays.find(p => p.decision_quality === 'poor')?.what_should_have_happened ?? 'N/A'
+  const accuracy = (good, decided) =>
+    decided > 0 ? `${Math.round((good / decided) * 100)}%` : 'N/A'
 
   return (
     <div style={{ marginBottom: 20 }}>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 12, marginBottom: 10 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
         <StatTile label="Total Plays" value={total} color={C.orange} />
-        <StatTile label="Off. Good Decisions" value={`${pct(offGood)}%`} color={C.green} />
-        <StatTile label="Off. Poor Decisions" value={`${pct(offPoor)}%`} color={C.red} />
-        <StatTile label="Def. Good Decisions" value={`${pct(defGood)}%`} color={C.green} />
-        <StatTile label="Def. Poor Decisions" value={`${pct(defPoor)}%`} color={C.red} />
-      </div>
-      <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: '14px 16px' }}>
-        <p style={{ fontSize: 11, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 4 }}>Most Common Offensive Issue</p>
-        <p style={{ fontSize: 13, color: C.muted, margin: 0 }}>{mostCommon}</p>
+        <StatTile label="Off. Decision Accuracy" value={accuracy(offGood, offDecided)} color={C.green} />
+        <StatTile label="Def. Decision Accuracy" value={accuracy(defGood, defDecided)} color={C.green} />
       </div>
     </div>
   )
@@ -122,8 +116,6 @@ function PlayCard({ play, videoRef }) {
 
       <CourtDiagram
         frames={play.frames}
-        playTimestamp={play.timestamp}
-        videoRef={videoRef}
         roster={play._roster}
       />
     </div>
@@ -315,6 +307,34 @@ function Navbar() {
   )
 }
 
+const JERSEY_COLORS = ['White', 'Black', 'Red', 'Blue', 'Navy', 'Green', 'Yellow', 'Orange', 'Purple', 'Gold', 'Gray', 'Teal']
+
+function ColorPicker({ label, value, onChange }) {
+  return (
+    <div>
+      <p style={{ margin: '0 0 8px', fontSize: 12, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.05em' }}>{label}</p>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+        {JERSEY_COLORS.map(color => (
+          <button
+            key={color}
+            onClick={() => onChange(color === value ? '' : color)}
+            style={{
+              fontSize: 12, padding: '5px 12px', borderRadius: 20,
+              background: value === color ? C.orange : 'transparent',
+              border: `1px solid ${value === color ? C.orange : C.border}`,
+              color: value === color ? '#000' : C.muted,
+              fontWeight: value === color ? 700 : 400,
+              cursor: 'pointer',
+            }}
+          >
+            {color}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function App() {
   const videoRef = useRef(null)
   const [file, setFile] = useState(null)
@@ -326,6 +346,8 @@ function App() {
   const [error, setError] = useState(null)
   const [offensePlayers, setOffensePlayers] = useState(null)
   const [defensePlayers, setDefensePlayers] = useState(null)
+  const [offenseColor, setOffenseColor] = useState('')
+  const [defenseColor, setDefenseColor] = useState('')
 
   async function handleUpload() {
     if (!file) return
@@ -350,6 +372,8 @@ function App() {
     formData.append('filename', uploadResult.filename)
     if (offensePlayers?.length) formData.append('offense_players', JSON.stringify(offensePlayers))
     if (defensePlayers?.length) formData.append('defense_players', JSON.stringify(defensePlayers))
+    if (offenseColor) formData.append('offense_color', offenseColor)
+    if (defenseColor) formData.append('defense_color', defenseColor)
     try {
       const res = await fetch('/api/analyze', { method: 'POST', body: formData })
       const data = await res.json()
@@ -374,6 +398,7 @@ function App() {
               setFile(f)
               setVideoUrl(f ? URL.createObjectURL(f) : null)
               setUploadResult(null); setPlays(null); setError(null)
+              setOffenseColor(''); setDefenseColor('')
             }} />
             <button onClick={handleUpload} disabled={!file || uploading || analyzing}>
               {uploading ? <Spinner label="Checking footage..." /> : 'Upload'}
@@ -389,14 +414,31 @@ function App() {
           )}
         </div>
 
-        {/* Roster + analyze */}
+        {/* Setup: roster + colors + analyze */}
         {uploadResult?.viable && !plays && (
           <div style={{ marginBottom: 24 }}>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 16 }}>
               <RosterLoader label="Offensive team" onPlayersLoaded={setOffensePlayers} />
               <RosterLoader label="Defensive team" onPlayersLoaded={setDefensePlayers} />
             </div>
-            <button onClick={handleAnalyze} disabled={analyzing} style={{ fontSize: 15, padding: '10px 24px' }}>
+
+            {/* Jersey color tagging */}
+            <div style={{ padding: 16, background: C.surface, borderRadius: 8, border: `1px solid ${C.border}`, marginBottom: 16 }}>
+              <p style={{ margin: '0 0 14px', fontWeight: 600, fontSize: 13, color: C.text }}>
+                Jersey Colors <span style={{ fontWeight: 400, color: C.muted }}>(optional — helps identify teams)</span>
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <ColorPicker label="Offense wears" value={offenseColor} onChange={setOffenseColor} />
+                <ColorPicker label="Defense wears" value={defenseColor} onChange={setDefenseColor} />
+              </div>
+              {offenseColor && defenseColor && (
+                <p style={{ margin: '12px 0 0', fontSize: 12, color: C.green }}>
+                  ✓ {offenseColor} = offense · {defenseColor} = defense
+                </p>
+              )}
+            </div>
+
+            <button onClick={handleAnalyze} disabled={analyzing} style={{ fontSize: 15, padding: '10px 28px' }}>
               {analyzing ? <Spinner label="Analyzing footage... (this may take a minute)" /> : 'Analyze Footage'}
             </button>
           </div>
